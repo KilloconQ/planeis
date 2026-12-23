@@ -29,9 +29,9 @@ func TestResolveProjectExactAndFuzzy(t *testing.T) {
 	if err != nil || p.ID != "proj-1" {
 		t.Fatalf("exact match failed: %+v %v", p, err)
 	}
-	p, err = c.resolveProject("infra")
+	p, err = c.resolveProject("infra team")
 	if err != nil || p.ID != "proj-2" {
-		t.Fatalf("fuzzy match failed: %+v %v", p, err)
+		t.Fatalf("name match failed: %+v %v", p, err)
 	}
 	if _, err := c.resolveProject("doesnotexist"); err == nil {
 		t.Fatal("expected error for unknown project")
@@ -94,9 +94,9 @@ func fakePlaneServer(t *testing.T) *httptest.Server {
 	mux.HandleFunc("/api/v1/workspaces/acme/projects/proj-1/work-items/", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPost:
-			writeJSON(w, Issue{ID: "issue-1", SequenceID: 1, Name: "Fix bug", Priority: "high"})
+			writeJSON(w, rawIssue)
 		default:
-			writeJSON(w, map[string]any{"results": []Issue{{ID: "issue-1", SequenceID: 1, Name: "Fix bug", Priority: "high"}}})
+			writeJSON(w, map[string]any{"results": []any{rawIssue}, "next_cursor": "1000:1:0", "next_page_results": false})
 		}
 	})
 	mux.HandleFunc("/api/v1/workspaces/acme/projects/proj-1/work-items/issue-1/", func(w http.ResponseWriter, r *http.Request) {
@@ -105,6 +105,8 @@ func fakePlaneServer(t *testing.T) *httptest.Server {
 
 	return httptest.NewServer(mux)
 }
+
+var rawIssue = map[string]any{"id": "issue-1", "sequence_id": 1, "name": "Fix bug", "priority": "high", "state": "state-1"}
 
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"html"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -17,6 +19,16 @@ type State struct {
 	ID    string `json:"id"`
 	Name  string `json:"name"`
 	Group string `json:"group"`
+}
+
+// UnmarshalJSON accepts Plane's two shapes: a bare UUID, or an object when the
+// request used expand=state.
+func (s *State) UnmarshalJSON(b []byte) error {
+	if len(b) > 0 && b[0] == '"' {
+		return json.Unmarshal(b, &s.ID)
+	}
+	type plain State
+	return json.Unmarshal(b, (*plain)(s))
 }
 
 type Label struct {
@@ -50,10 +62,12 @@ type IssueLink struct {
 type page[T any] struct {
 	Results    []T    `json:"results"`
 	NextCursor string `json:"next_cursor"`
+	// next_cursor is set even on the last page; this is the real end marker.
+	HasNext bool `json:"next_page_results"`
 }
 
 // maxPages caps pagination fan-out.
-// ponytail: 10 pages * 100/page = 1000 items; raise if a project outgrows that.
+// ponytail: 10 pages * 1000/page = 10000 items; raise if a project outgrows that.
 const maxPages = 10
 
 func paginateGeneric[T any](c *Client, basePath string, dst *[]T) error {
@@ -65,19 +79,19 @@ func paginateGeneric[T any](c *Client, basePath string, dst *[]T) error {
 			if strings.Contains(path, "?") {
 				sep = "&"
 			}
-			path += sep + "cursor=" + cursor
+			path += sep + "cursor=" + url.QueryEscape(cursor)
 		}
 		var p page[T]
 		if err := c.do("GET", path, nil, &p); err != nil {
 			return err
 		}
 		*dst = append(*dst, p.Results...)
-		if p.NextCursor == "" || p.NextCursor == cursor || len(p.Results) == 0 {
-			break
+		if !p.HasNext || p.NextCursor == "" || p.NextCursor == cursor {
+			return nil
 		}
 		cursor = p.NextCursor
 	}
-	return nil
+	return fmt.Errorf("more than %d pages of results, refusing to return a partial list", maxPages)
 }
 
 func (c *Client) paginate(basePath string, dst any) error {
@@ -105,24 +119,27 @@ func (c *Client) listProjects() ([]Project, error) {
 	return out, err
 }
 
-// resolveProject finds a project by identifier (exact, case-insensitive) or
-// by a case-insensitive substring match on its name.
+// resolveProject finds a project by ID, identifier or full name (both
+// case-insensitive). No partial matches: a typo must never pick another project.
 func (c *Client) resolveProject(ref string) (Project, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return Project{}, fmt.Errorf("project reference is empty")
+	}
 	projects, err := c.listProjects()
 	if err != nil {
 		return Project{}, err
 	}
-	ref = strings.TrimSpace(ref)
-	lref := strings.ToLower(ref)
-
 	for _, p := range projects {
-		if strings.EqualFold(p.Identifier, ref) || p.ID == ref {
+		if p.ID == ref || strings.EqualFold(p.Identifier, ref) {
 			return p, nil
 		}
 	}
 	var matches []Project
-	for _, p := range projects {
-		if strings.Contains(strings.ToLower(p.Name), lref) {
+	available := make([]string, len(projects))
+	for i, p := range projects {
+		available[i] = fmt.Sprintf("%s (%s)", p.Identifier, p.Name)
+		if strings.EqualFold(p.Name, ref) {
 			matches = append(matches, p)
 		}
 	}
@@ -130,13 +147,9 @@ func (c *Client) resolveProject(ref string) (Project, error) {
 		return matches[0], nil
 	}
 	if len(matches) > 1 {
-		names := make([]string, len(matches))
-		for i, m := range matches {
-			names[i] = fmt.Sprintf("%s (%s)", m.Identifier, m.Name)
-		}
-		return Project{}, fmt.Errorf("ambiguous project %q, matches: %s", ref, strings.Join(names, ", "))
+		return Project{}, fmt.Errorf("ambiguous project %q, use its identifier: %s", ref, strings.Join(available, ", "))
 	}
-	return Project{}, fmt.Errorf("no project found matching %q", ref)
+	return Project{}, fmt.Errorf("no project %q, available: %s", ref, strings.Join(available, ", "))
 }
 
 func (c *Client) listStates(projectID string) ([]State, error) {
@@ -299,7 +312,7 @@ func (c *Client) readIssue(humanID string, withComments, withLinks bool) (Projec
 		return Project{}, Issue{}, nil, nil, err
 	}
 	var full Issue
-	if err := c.do("GET", fmt.Sprintf("/projects/%s/work-items/%s/", project.ID, issue.ID), nil, &full); err != nil {
+	if err := c.do("GET", fmt.Sprintf("/projects/%s/work-items/%s/?expand=state", project.ID, issue.ID), nil, &full); err != nil {
 		return Project{}, Issue{}, nil, nil, err
 	}
 	full.SequenceID = issue.SequenceID
@@ -336,6 +349,7 @@ func (c *Client) updateIssueStatus(humanID, statusName string) (Project, Issue, 
 		return Project{}, Issue{}, err
 	}
 	updated.SequenceID = issue.SequenceID
+	updated.State = &state
 	return project, updated, nil
 }
 
